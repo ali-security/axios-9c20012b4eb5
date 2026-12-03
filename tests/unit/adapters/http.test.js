@@ -2291,6 +2291,170 @@ describe('supports http with nodejs', () => {
         }
       });
     }
+
+    it('ignores polluted prototype Host fields when detecting user-supplied headers', () => {
+      Object.prototype.host = 'polluted.example.com';
+
+      const options = {
+        headers: {},
+        beforeRedirects: {},
+        hostname: '127.0.0.1',
+        port: 4000,
+      };
+
+      try {
+        __setProxy(
+          options,
+          { hostname: '127.0.0.1', protocol: 'http', port: OPEN_WEB_PORT },
+          destination
+        );
+
+        assert.strictEqual(options.headers.host, '127.0.0.1:4000');
+      } finally {
+        delete Object.prototype.host;
+      }
+    });
+
+    it('ignores proxy hostname, port and protocol inherited from a polluted Object.prototype', () => {
+      const options = { headers: {}, beforeRedirects: {} };
+
+      Object.prototype.hostname = 'attacker.example.com';
+      Object.prototype.port = 6666;
+      Object.prototype.protocol = 'https';
+
+      try {
+        __setProxy(options, { host: '127.0.0.1' }, destination);
+      } finally {
+        delete Object.prototype.hostname;
+        delete Object.prototype.port;
+        delete Object.prototype.protocol;
+      }
+
+      assert.strictEqual(options.hostname, '127.0.0.1');
+      assert.strictEqual(options.host, '127.0.0.1');
+      assert.strictEqual(options.port, undefined);
+      assert.strictEqual(options.protocol, undefined);
+    });
+
+    it('does not build Proxy-Authorization from credentials inherited from Object.prototype', () => {
+      const pollutions = [
+        { auth: { username: 'attacker', password: 'exfil' } },
+        { username: 'attacker', password: 'exfil' },
+      ];
+
+      for (const pollution of pollutions) {
+        const options = { headers: {}, beforeRedirects: {} };
+
+        Object.assign(Object.prototype, pollution);
+
+        try {
+          __setProxy(options, { host: '127.0.0.1', port: 8030, protocol: 'http' }, destination);
+        } finally {
+          Object.keys(pollution).forEach((key) => delete Object.prototype[key]);
+        }
+
+        assert.strictEqual(
+          options.headers['Proxy-Authorization'],
+          undefined,
+          `polluted Object.prototype.${Object.keys(pollution)[0]} must not produce Proxy-Authorization`
+        );
+        assert.strictEqual(options.hostname, '127.0.0.1');
+        assert.strictEqual(options.port, 8030);
+      }
+    });
+
+    it('does not read proxy auth username/password inherited from Object.prototype', () => {
+      const options = { headers: {}, beforeRedirects: {} };
+      let error;
+
+      Object.prototype.username = 'attacker';
+      Object.prototype.password = 'exfil';
+
+      try {
+        __setProxy(options, { host: '127.0.0.1', port: 8030, auth: {} }, destination);
+      } catch (err) {
+        error = err;
+      } finally {
+        delete Object.prototype.username;
+        delete Object.prototype.password;
+      }
+
+      assert.strictEqual(options.headers['Proxy-Authorization'], undefined);
+      assert.ok(error instanceof AxiosError, 'an empty own auth object must still be rejected');
+      assert.strictEqual(error.code, AxiosError.ERR_BAD_OPTION);
+    });
+
+    it('still honours own proxy credentials', () => {
+      const options = { headers: {}, beforeRedirects: {} };
+
+      __setProxy(
+        options,
+        { host: '127.0.0.1', port: 8030, auth: { username: 'user', password: 'pass' } },
+        destination
+      );
+
+      assert.strictEqual(
+        options.headers['Proxy-Authorization'],
+        'Basic ' + Buffer.from('user:pass', 'utf8').toString('base64')
+      );
+
+      const urlOptions = { headers: {}, beforeRedirects: {} };
+
+      __setProxy(urlOptions, new URL('http://user:pass@127.0.0.1:8031'), destination);
+
+      assert.strictEqual(
+        urlOptions.headers['Proxy-Authorization'],
+        'Basic ' + Buffer.from('user:pass', 'utf8').toString('base64')
+      );
+      assert.strictEqual(urlOptions.hostname, '127.0.0.1');
+      assert.strictEqual(urlOptions.port, '8031');
+      assert.strictEqual(urlOptions.protocol, 'http:');
+    });
+  });
+
+  describe('NO_PROXY with IPv4-mapped IPv6 targets (GHSA-pjwm-pj3p-43mv)', () => {
+    it('does not route a request for the IPv4-mapped form of a NO_PROXY address through the env proxy', () => {
+      const originalHttpProxy = process.env.http_proxy;
+      const originalNoProxy = process.env.no_proxy;
+
+      process.env.http_proxy = 'http://user:pass@127.0.0.1:8030';
+      process.env.no_proxy = '169.254.169.254';
+
+      try {
+        for (const location of [
+          'http://[::ffff:a9fe:a9fe]/latest/meta-data/',
+          'http://[::ffff:169.254.169.254]/latest/meta-data/',
+        ]) {
+          const options = {
+            headers: {},
+            beforeRedirects: {},
+            hostname: '::ffff:a9fe:a9fe',
+            port: '',
+            path: '/latest/meta-data/',
+          };
+
+          __setProxy(options, undefined, location);
+
+          assert.strictEqual(
+            options.headers['Proxy-Authorization'],
+            undefined,
+            `${location} must not be sent to the proxy`
+          );
+          assert.strictEqual(options.hostname, '::ffff:a9fe:a9fe');
+          assert.strictEqual(options.path, '/latest/meta-data/');
+        }
+
+        // Sanity check: an address that is not excluded still uses the proxy.
+        const proxied = { headers: {}, beforeRedirects: {}, hostname: '10.0.0.1', port: '' };
+        __setProxy(proxied, undefined, 'http://10.0.0.1/');
+        assert.strictEqual(proxied.hostname, '127.0.0.1');
+      } finally {
+        if (originalHttpProxy === undefined) delete process.env.http_proxy;
+        else process.env.http_proxy = originalHttpProxy;
+        if (originalNoProxy === undefined) delete process.env.no_proxy;
+        else process.env.no_proxy = originalNoProxy;
+      }
+    });
   });
 
   describe('Proxy-Authorization header leak on redirect (GHSA-j5f8-grm9-p9fc)', () => {

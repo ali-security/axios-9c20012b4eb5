@@ -221,4 +221,40 @@ describe('xsrf (vitest browser)', () => {
     });
   });
 
+  // GHSA-hfxv-24rg-xrqf: xsrfCookieName was interpolated into a RegExp when the
+  // XSRF cookie was read, so regex metacharacters in an attacker-influenced name
+  // could match a different cookie or backtrack catastrophically.
+  describe('xsrfCookieName with regex metacharacters', () => {
+    const expireCookie = (name) => {
+      document.cookie = `${name}=; expires=${new Date(Date.now() - 86400000).toUTCString()}; path=/`;
+    };
+
+    it('should not read a different cookie whose name matches the xsrfCookieName as a pattern', async () => {
+      document.cookie = 'XSRFxTOKEN=stolen; path=/';
+
+      try {
+        const request = await sendRequest('/foo', { xsrfCookieName: 'XSRF.TOKEN' });
+
+        expect(request.requestHeaders[axios.defaults.xsrfHeaderName]).toBeUndefined();
+      } finally {
+        expireCookie('XSRFxTOKEN');
+      }
+    });
+
+    it('should not hang request preparation on a nested-quantifier xsrfCookieName', async () => {
+      const longName = 'a'.repeat(32);
+      document.cookie = `${longName}=1; path=/`;
+
+      try {
+        const start = Date.now();
+        const request = await sendRequest('/foo', { xsrfCookieName: '(a+)+b' });
+
+        expect(Date.now() - start).toBeLessThan(1000);
+        expect(request.requestHeaders[axios.defaults.xsrfHeaderName]).toBeUndefined();
+      } finally {
+        expireCookie(longName);
+      }
+    });
+  });
+
 });
