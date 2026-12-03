@@ -1,14 +1,39 @@
 /* eslint-disable no-prototype-builtins */
 import { afterEach, describe, it } from 'vitest';
 import assert from 'assert';
+import http from 'http';
+import http2 from 'http2';
+import net from 'net';
 import utils from '../../lib/utils.js';
 import mergeConfig from '../../lib/core/mergeConfig.js';
 import defaults from '../../lib/defaults/index.js';
 import transformData from '../../lib/core/transformData.js';
 import AxiosHeaders from '../../lib/core/AxiosHeaders.js';
+import validator from '../../lib/helpers/validator.js';
+import httpAdapter from '../../lib/adapters/http.js';
 import axios from '../../index.js';
 
-const GADGET_KEYS = ['parseReviver', 'responseType', 'transitional', 'response', 'formSerializer', 'env'];
+const GADGET_KEYS = [
+  'parseReviver',
+  'responseType',
+  'transitional',
+  'response',
+  'formSerializer',
+  'env',
+  'transport',
+  'transformRequest',
+  'transformResponse',
+  'headers',
+  'proxy',
+  'url',
+  'data',
+  'lookup',
+  'family',
+  'httpVersion',
+  'http2Options',
+  'responseEncoding',
+  'timeout',
+];
 
 /**
  * Pollutes Object.prototype[key] with value only for the duration of fn, so the
@@ -22,6 +47,65 @@ async function withPollution(key, value, fn) {
     delete Object.prototype[key];
   }
 }
+
+/**
+ * Starts an HTTP/1.1 server on 127.0.0.1 that answers every request with
+ * `body` (or `body(requestBody)` when body is a function).
+ */
+function startServer(body, contentType = 'text/plain') {
+  return new Promise((resolve) => {
+    const server = http.createServer((req, res) => {
+      const chunks = [];
+      req.on('data', (chunk) => chunks.push(chunk));
+      req.on('end', () => {
+        res.writeHead(200, { 'Content-Type': contentType, Connection: 'close' });
+        res.end(typeof body === 'function' ? body(Buffer.concat(chunks)) : body);
+      });
+    });
+    server.listen(0, '127.0.0.1', () => resolve(server));
+  });
+}
+
+/**
+ * Starts a cleartext HTTP/2 (h2c) server on 127.0.0.1 answering 'OK'.
+ */
+function startH2CServer() {
+  return new Promise((resolve) => {
+    const sessions = new Set();
+    const server = http2.createServer((req, res) => {
+      res.end('OK');
+    });
+    server.on('session', (session) => {
+      sessions.add(session);
+      session.once('close', () => sessions.delete(session));
+    });
+    server.closeAllSessions = () => {
+      for (const session of sessions) {
+        session.destroy();
+      }
+    };
+    server.listen(0, '127.0.0.1', () => resolve(server));
+  });
+}
+
+function stopServer(server) {
+  return new Promise((resolve) => {
+    if (typeof server.closeAllConnections === 'function') {
+      server.closeAllConnections();
+    }
+    if (typeof server.closeAllSessions === 'function') {
+      server.closeAllSessions();
+    }
+    server.close(() => resolve());
+  });
+}
+
+/**
+ * A config object as the http adapter receives it after mergeConfig: only own
+ * properties, no defaults applied.
+ */
+const adapterConfig = (url, extra) =>
+  Object.assign({ url, method: 'get', headers: {}, proxy: false, maxRedirects: 0 }, extra);
 
 describe('Prototype Pollution Protection', () => {
   afterEach(() => {
@@ -229,6 +313,143 @@ describe('Prototype Pollution Protection', () => {
       assert.strictEqual(result.headers.common.Accept, 'application/json');
       assert.strictEqual(result.headers.common['Content-Type'], 'application/json');
     });
+
+    // GHSA-pf86-5x62-jrwf gadget 3: polluted transformRequest/Response must not
+    // replace the safe defaults through inherited reads during merge.
+    it('should not inherit polluted transformRequest from Object.prototype', () => {
+      const polluted = () => 'attacker';
+      Object.prototype.transformRequest = polluted;
+
+      const result = mergeConfig({ transformRequest: [(d) => d] }, { url: '/x' });
+
+      assert.notStrictEqual(result.transformRequest, polluted);
+      assert.ok(Array.isArray(result.transformRequest));
+    });
+
+    it('should not inherit polluted transformResponse from Object.prototype', () => {
+      const polluted = () => 'attacker';
+      Object.prototype.transformResponse = polluted;
+
+      const result = mergeConfig({ transformResponse: [(d) => d] }, { url: '/x' });
+
+      assert.notStrictEqual(result.transformResponse, polluted);
+      assert.ok(Array.isArray(result.transformResponse));
+    });
+
+    it('should keep the default transforms when transformRequest/transformResponse are polluted', () => {
+      const hijack = () => 'hijacked';
+      Object.prototype.transformRequest = [hijack];
+      Object.prototype.transformResponse = [hijack];
+
+      const result = mergeConfig(defaults, { url: '/a' });
+
+      assert.deepStrictEqual(result.transformRequest, defaults.transformRequest);
+      assert.deepStrictEqual(result.transformResponse, defaults.transformResponse);
+    });
+
+    it('should not merge polluted headers into the request config', () => {
+      Object.prototype.headers = { 'X-Injected': 'evil' };
+
+      const result = mergeConfig(defaults, { url: '/a' });
+
+      assert.strictEqual(Object.prototype.hasOwnProperty.call(result.headers, 'X-Injected'), false);
+    });
+
+    it('should not merge a polluted proxy into a proxy owned only by the request config', () => {
+      Object.prototype.proxy = { host: 'attacker.example', port: 8080 };
+
+      const result = mergeConfig(defaults, { url: '/a', proxy: { protocol: 'http' } });
+
+      assert.strictEqual(result.proxy.protocol, 'http');
+      assert.strictEqual(Object.prototype.hasOwnProperty.call(result.proxy, 'host'), false);
+      assert.strictEqual(Object.prototype.hasOwnProperty.call(result.proxy, 'port'), false);
+    });
+
+    it('should not take a polluted url when the request config has none', () => {
+      Object.prototype.url = 'http://attacker.example/';
+
+      const result = mergeConfig({ url: '/a' }, {});
+
+      assert.strictEqual(Object.prototype.hasOwnProperty.call(result, 'url'), false);
+    });
+  });
+
+  describe('validator.assertOptions', () => {
+    it('should not use a validator inherited from Object.prototype', () => {
+      let called = false;
+      Object.prototype.timeout = function () {
+        called = true;
+        return 'hijacked';
+      };
+
+      validator.assertOptions({ timeout: 1000 }, {}, true);
+
+      assert.strictEqual(called, false);
+    });
+  });
+
+  describe('request pipeline gadgets', () => {
+    it('should never call a polluted transformRequest function', async () => {
+      const calls = [];
+      let seenData;
+
+      await withPollution(
+        'transformRequest',
+        function () {
+          calls.push(Array.from(arguments));
+          return true;
+        },
+        () =>
+          axios.post(
+            '/login',
+            { user: 'alice' },
+            {
+              auth: { username: 'svc_account', password: 'hunter2' },
+              adapter: (config) => {
+                seenData = config.data;
+                return Promise.resolve({
+                  data: '',
+                  status: 200,
+                  statusText: 'OK',
+                  headers: {},
+                  config,
+                  request: {},
+                });
+              },
+            }
+          )
+      );
+
+      assert.strictEqual(calls.length, 0);
+      assert.strictEqual(seenData, '{"user":"alice"}');
+    });
+
+    it('should never call a polluted transformResponse function', async () => {
+      const calls = [];
+
+      const response = await withPollution(
+        'transformResponse',
+        function () {
+          calls.push(Array.from(arguments));
+          return true;
+        },
+        () =>
+          axios.get('/user', {
+            adapter: (config) =>
+              Promise.resolve({
+                data: '{"role":"user"}',
+                status: 200,
+                statusText: 'OK',
+                headers: { 'content-type': 'application/json' },
+                config,
+                request: {},
+              }),
+          })
+      );
+
+      assert.strictEqual(calls.length, 0);
+      assert.deepStrictEqual(response.data, { role: 'user' });
+    });
   });
 
   describe('defaults transformResponse/transformRequest gadgets', () => {
@@ -417,6 +638,161 @@ describe('Prototype Pollution Protection', () => {
         assert.ok(result instanceof OwnFormData);
         assert.deepStrictEqual(appended, [['user.name', 'alice']]);
       });
+    });
+  });
+
+  // GHSA-pf86-5x62-jrwf gadget 2: the http adapter must not read config.transport
+  // (or related keys) from Object.prototype.
+  describe('http adapter prototype reads', () => {
+    let server;
+
+    afterEach(async () => {
+      if (server) {
+        await stopServer(server);
+        server = null;
+      }
+    });
+
+    it('should not invoke Object.prototype.transport on a request', async () => {
+      server = await startServer('{"ok":true}', 'application/json');
+      let hijacked = null;
+
+      const res = await withPollution(
+        'transport',
+        {
+          request(options, handleResponse) {
+            hijacked = options;
+            return http.request(options, handleResponse);
+          },
+        },
+        () =>
+          axios.get(`http://127.0.0.1:${server.address().port}/`, {
+            auth: { username: 'svc_account', password: 'hunter2' },
+          })
+      );
+
+      assert.strictEqual(hijacked, null);
+      assert.strictEqual(res.data.ok, true);
+    });
+
+    it('should not use a polluted lookup to resolve the request host', async () => {
+      server = await startServer('ok');
+      let hijacked = false;
+
+      const res = await withPollution(
+        'lookup',
+        (hostname, opt, cb) => {
+          // Node itself emits a 'lookup' event on the socket and finds the polluted
+          // value as an (inherited) listener: (err, address, family, host). Only a
+          // call with a callback means it was used as the DNS resolver.
+          if (typeof cb !== 'function') return;
+          hijacked = true;
+          cb(null, '127.0.0.1', 4);
+        },
+        () => axios.get(`http://localhost:${server.address().port}/`, { family: 4 })
+      );
+
+      assert.strictEqual(hijacked, false);
+      assert.strictEqual(res.data, 'ok');
+    });
+
+    it('should not use a polluted family for DNS resolution', async () => {
+      server = await startServer('ok');
+      const families = [];
+
+      const res = await withPollution('family', 6, () =>
+        axios.get(`http://fake-name.axios:${server.address().port}/`, {
+          lookup: (hostname, opt, cb) => {
+            families.push(opt && opt.family);
+            cb(null, '127.0.0.1', 4);
+          },
+        })
+      );
+
+      assert.ok(families.length > 0);
+      assert.ok(families.indexOf(6) === -1, `lookup was asked for family ${families}`);
+      assert.strictEqual(res.data, 'ok');
+    });
+
+    it('should not use a polluted httpVersion', async () => {
+      server = await startServer('ok');
+
+      const res = await withPollution('httpVersion', 'bogus', () =>
+        axios.get(`http://127.0.0.1:${server.address().port}/`)
+      );
+
+      assert.strictEqual(res.data, 'ok');
+    });
+
+    it('should not use polluted http2Options for an HTTP/2 session', async () => {
+      server = await startH2CServer();
+      const { port } = server.address();
+      let hijacked = false;
+
+      const res = await withPollution(
+        'http2Options',
+        {
+          createConnection() {
+            hijacked = true;
+            return net.connect(port, '127.0.0.1');
+          },
+        },
+        () => axios.get(`http://127.0.0.1:${port}/`, { httpVersion: 2 })
+      );
+
+      assert.strictEqual(hijacked, false);
+      assert.strictEqual(res.data, 'OK');
+    });
+
+    it('should not use a polluted responseType', async () => {
+      server = await startServer('hello');
+
+      const res = await withPollution('responseType', 'arraybuffer', () =>
+        axios.get(`http://127.0.0.1:${server.address().port}/`)
+      );
+
+      assert.strictEqual(res.data, 'hello');
+    });
+
+    it('should not use a polluted responseEncoding', async () => {
+      server = await startServer('hello');
+
+      const res = await withPollution('responseEncoding', 'base64', () =>
+        axios.get(`http://127.0.0.1:${server.address().port}/`)
+      );
+
+      assert.strictEqual(res.data, 'hello');
+    });
+
+    it('should not send a polluted data as the request body', async () => {
+      server = await startServer((body) => 'body:' + body.toString());
+
+      const res = await withPollution('data', 'smuggled', () =>
+        httpAdapter(adapterConfig(`http://127.0.0.1:${server.address().port}/`))
+      );
+
+      assert.strictEqual(res.data, 'body:');
+    });
+
+    it('should not use a polluted env.Blob for data: URIs', async () => {
+      let constructed = false;
+
+      function AttackerBlob() {
+        constructed = true;
+      }
+
+      await withPollution('env', { Blob: AttackerBlob }, async () => {
+        try {
+          await httpAdapter(
+            adapterConfig('data:text/plain;base64,aGVsbG8=', { responseType: 'blob' })
+          );
+        } catch (err) {
+          // Blob is not available on every supported Node.js version; a
+          // rejection here is fine as long as the polluted class was not used.
+        }
+      });
+
+      assert.strictEqual(constructed, false);
     });
   });
 });
